@@ -1,6 +1,6 @@
 """Interactive proof-of-concept dashboard (setup guide Step 9).
 
-Run locally or in GitHub Codespaces (12 pages):   streamlit run app.py
+Run locally or in GitHub Codespaces (14 pages):   streamlit run app.py
 Deploy: Streamlit Community Cloud, main file app.py (see README).
 """
 from __future__ import annotations
@@ -20,6 +20,7 @@ from src.inventory import findings, recommended_levels, service_levels, stock_de
 from src import pnl as PNL
 from src import scenarios as SCN
 from src import assistant as ASST
+from src import demand_plan as DP
 
 st.set_page_config(page_title="Parts demand planning: proof of concept", layout="wide")
 
@@ -73,9 +74,15 @@ def sim_inputs(a):
 
 
 @st.cache_data(show_spinner="Replaying both stocking policies over the last 39 weeks...")
-def run_findings(v: str, targets: tuple, cycle: float, special: bool):
+def run_findings(v: str, targets: tuple, cycle: float, special: bool, ov: str = ""):
+    """ov = the planner overrides (JSON). When present, they shift today's recommended stock levels."""
     data = load_vertical(v)
-    return findings(data["series"], sim_inputs(data["arrays"]), dict(targets), cycle, special, data["one_off"])
+    series = data["series"]
+    if ov:
+        a_ = data["arrays"]
+        fd = DP.forecast_dates(data["meta"], a_["F"].shape[1])
+        series = DP.adjusted_series(series, a_["F"], DP.apply(series, a_["F"], fd, json.loads(ov)))
+    return findings(series, sim_inputs(data["arrays"]), dict(targets), cycle, special, data["one_off"])
 
 
 @st.cache_data(show_spinner="Tracing the inventory vs. fill-rate curve...")
@@ -109,7 +116,7 @@ def erp_conn(v: str) -> MockERPConnector:
     return MockERPConnector(db)
 
 
-PAGES = ["Summary", "Planning assistant", "Value impact", "Scenario planning", "Financial P&L", "KPI scorecard", "Forecast accuracy", "Inventory", "Part detail",
+PAGES = ["Summary", "Demand plan", "Planning assistant", "Value impact", "Scenario planning", "Financial P&L", "KPI scorecard", "Forecast accuracy", "Inventory", "Part detail",
          "Approvals", "Mock ERP", "Upload data", "Settings and data"]
 
 # ---------------------------------------------------------------- sidebar
@@ -133,7 +140,10 @@ targets = (("A", sl_a), ("B", sl_b), ("C", sl_c))
 
 data = load_vertical(v)
 s, a, meta = data["series"], data["arrays"], data["meta"]
-f = run_findings(v, targets, float(cycle), special)
+OVS = DP.load_overrides(v)
+FDATES = DP.forecast_dates(meta, a["F"].shape[1])
+FINAL = DP.apply(s, a["F"], FDATES, OVS)
+f = run_findings(v, targets, float(cycle), special, DP.key(v) if OVS else "")
 F_SLIDERS = f
 UPLOADED = bool(meta.get("uploaded"))
 st.sidebar.caption(f"{'Uploaded data' if UPLOADED else 'Mock data only'}. History {meta['first_week']} to "
@@ -355,6 +365,9 @@ def page_part():
     fig.add_trace(go.Scatter(x=bt, y=a["cv_win"][i], name="Our forecast (backtest)", line=dict(color=ACCENT, width=3)))
     fig.add_trace(go.Scatter(x=fdates, y=a["F"][i], name="Our forecast (next 26 weeks)",
                              line=dict(color=ACCENT, width=3, dash="dash")))
+    if not np.allclose(FINAL[i], a["F"][i]):
+        fig.add_trace(go.Scatter(x=fdates, y=FINAL[i], name="With planner overrides",
+                                 line=dict(color=GOOD, width=3)))
     fig.update_layout(title="Weekly demand and forecasts", height=380, margin=dict(l=10, r=10, t=50, b=10),
                       legend=dict(orientation="h", y=-0.2))
     st.plotly_chart(fig, width="stretch")
@@ -1609,7 +1622,192 @@ def page_assistant():
     st.rerun()
 
 
-{"Summary": page_summary, "Planning assistant": page_assistant, "Value impact": page_value, "Scenario planning": page_scenarios,
+@st.cache_data(show_spinner=False)
+def load_mase(v: str) -> pd.DataFrame:
+    p = RESULTS / v / "series_mase.parquet"
+    return pd.read_parquet(p) if p.exists() else pd.DataFrame(columns=["unique_id"])
+
+
+def page_demand_plan():
+    st.title("Demand plan")
+    st.markdown("The engine's **statistical forecast** for every SKU-location, plus any **planner overrides**, gives the "
+                "**final plan**. The final plan drives the recommended stock levels on the Inventory, Approvals and Part "
+                "detail pages, so an override changes what gets ordered.")
+    D, F = a["D"], a["F"]
+    hist_dates = pd.date_range(end=meta["last_week"], periods=D.shape[1], freq="W-MON")
+    flt = st.columns(4)
+    locs = flt[0].multiselect("Location", sorted(s["location_name"].astype(str).unique()))
+    cats = flt[1].multiselect("Category", sorted(s["category"].astype(str).unique()))
+    abcs = flt[2].multiselect("ABC class", ["A", "B", "C"])
+    sups = flt[3].multiselect("Supplier", sorted(s["supplier_name"].astype(str).unique()))
+    m = np.ones(len(s), bool)
+    for col, sel in [("location_name", locs), ("category", cats), ("abc", abcs), ("supplier_name", sups)]:
+        if sel:
+            m &= s[col].astype(str).isin(sel).to_numpy()
+    sub, Fm, Xm, Dm = s[m], F[m], FINAL[m], D[m]
+    price = sub["price"].to_numpy()
+
+    nxt_u, nxt_v = Xm[:, :DP.NEAR].sum(), (Xm[:, :DP.NEAR].sum(1) * price).sum()
+    ly_u = Dm[:, -52:-52 + DP.NEAR].sum() if D.shape[1] >= 52 else np.nan
+    last_u = Dm[:, -DP.NEAR:].sum()
+    c = st.columns(5)
+    c[0].metric("SKU-locations in view", f"{int(m.sum()):,}")
+    c[1].metric("Final plan, next 13 weeks", f"{nxt_u:,.0f} units", help="Sum across the parts in view.")
+    c[2].metric("Sales value, next 13 weeks", money(nxt_v))
+    c[3].metric("vs. same 13 weeks last year", f"{nxt_u / ly_u - 1:+.1%}" if ly_u else "n/a")
+    c[4].metric("Active overrides", f"{len(OVS)}", f"{int(DP.touched(s, OVS).sum())} SKU-locations", delta_color="off")
+
+    v1, v2, v3 = st.columns(3)
+    by_label = v1.selectbox("Roll up by", list(DP.GROUPS))
+    measure = v2.selectbox("Measure", ["Units", "Sales value ($)", "Cost value ($)"])
+    monthly = v3.radio("Buckets", ["Monthly", "Weekly"], horizontal=True) == "Monthly"
+    by = DP.GROUPS[by_label]
+
+    hist = DP.rollup(sub, Dm[:, -52:], hist_dates[-52:], None, measure, False)["Total"]
+    stat = DP.rollup(sub, Fm, FDATES, None, measure, False)["Total"]
+    fin = DP.rollup(sub, Xm, FDATES, None, measure, False)["Total"]
+    ly = DP.rollup(sub, Dm[:, -52:-52 + F.shape[1]], FDATES, None, measure, False)["Total"] if D.shape[1] >= 52 else None
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=hist.index, y=hist.values, name="Actual demand, last 52 weeks", marker_color=GREY))
+    if ly is not None:
+        fig.add_trace(go.Scatter(x=ly.index, y=ly.values, name="Same weeks last year", line=dict(color=GREY, dash="dot")))
+    fig.add_trace(go.Scatter(x=stat.index, y=stat.values, name="Statistical forecast", line=dict(color=INK, dash="dash")))
+    fig.add_trace(go.Scatter(x=fin.index, y=fin.values, name="Final plan (with overrides)", line=dict(color=ACCENT, width=3)))
+    fig.update_layout(title=f"Weekly {measure.lower()}: history and the next {F.shape[1]} weeks", height=380,
+                      margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.2))
+    st.plotly_chart(fig, width="stretch")
+
+    tab = DP.rollup(sub, Xm, FDATES, by, measure, monthly).T
+    tab.index.name = by_label
+    tab.columns = [d.strftime("%b %Y") if monthly else d.strftime("%d %b") for d in tab.columns]
+    stat_g = DP.rollup(sub, Fm, FDATES, by, measure, False).sum()
+    tab["Final, 26 weeks"] = tab.sum(1)
+    tab["Statistical, 26 weeks"] = stat_g.reindex(tab.index).to_numpy()
+    tab["Override effect"] = tab["Final, 26 weeks"] / tab["Statistical, 26 weeks"].replace(0, np.nan) - 1
+    tab = tab.sort_values("Final, 26 weeks", ascending=False)
+    fmt = {col: ("{:,.0f}" if measure == "Units" else "${:,.0f}") for col in tab.columns}
+    fmt["Override effect"] = "{:+.1%}"
+    st.dataframe(tab.style.format(fmt, na_rep="–"), width="stretch")
+
+    st.subheader("1 · Parts to review")
+    fl = DP.flags(s, D, F, FINAL, load_mase(v), data["winners"], FDATES)
+    fl = fl[fl["uid"].isin(sub["uid"])]
+    kinds = ["Big change", "High forecast error", "Stock-out risk", "New part", "Season peak soon"]
+    pick_kinds = st.multiselect("Show flags", kinds, default=kinds)
+    fl = fl[fl["flags"].apply(lambda x: any(k in x for k in pick_kinds))]
+    st.caption(f"{len(fl):,} SKU-locations flagged, most flags and biggest dollar swing first. Big change: next 13 weeks "
+               "differ from the last 13 by over 50% and $500. High forecast error: backtest error over 1.5x a naive "
+               "forecast. Stock-out risk: an A or B part whose stock and open orders don't cover lead-time demand. "
+               "New part: first sale in the last 26 weeks. Season peak soon: seasonal part peaking within 8 weeks.")
+    show = fl.rename(columns={"item_id": "Part", "location_id": "Loc", "description": "Description", "abc": "ABC",
+                              "flags": "Why it's flagged", "last_13w_units": "Last 13 wks",
+                              "same_13w_last_year": "Same 13 wks LY", "next_13w_units": "Next 13 wks (plan)",
+                              "next_13w_value": "Next 13 wks $ (cost)"})
+    st.dataframe(show[["Part", "Loc", "Description", "ABC", "Why it's flagged", "Last 13 wks", "Same 13 wks LY",
+                       "Next 13 wks (plan)", "Next 13 wks $ (cost)"]].head(300).style.format(
+                 {"Last 13 wks": "{:,.0f}", "Same 13 wks LY": "{:,.0f}", "Next 13 wks (plan)": "{:,.1f}",
+                  "Next 13 wks $ (cost)": "${:,.0f}"}), hide_index=True, width="stretch", height=300)
+
+    st.subheader("2 · Planner overrides")
+    scope = st.radio("Apply to", ["One SKU-location", f"All {int(m.sum()):,} SKU-locations in the current filter"],
+                     horizontal=True)
+    one = scope == "One SKU-location"
+    if one:
+        order = list(fl["uid"]) + [u for u in sub["uid"] if u not in set(fl["uid"])]
+        lab = {r.uid: f"{r.item_id} @ {r.location_id} · {r.description}" for r in sub.itertuples()}
+        uid = st.selectbox("SKU-location (flagged parts first; type to search)", order, format_func=lambda u: lab[u])
+        uids, scope_label = [uid], lab[uid]
+    else:
+        uids = list(sub["uid"])
+        parts = [f"{k}: {', '.join(x)}" for k, x in [("Location", locs), ("Category", cats), ("ABC", abcs), ("Supplier", sups)] if x]
+        scope_label = "; ".join(parts) if parts else "All SKU-locations"
+    wk_labels = [d.strftime("%Y-%m-%d") for d in FDATES]
+    o1, o2, o3 = st.columns([2, 1, 1])
+    start, end = o1.select_slider("Weeks affected", wk_labels, value=(wk_labels[0], wk_labels[7]))
+    kind = o2.selectbox("Change", list(DP.KINDS), format_func=lambda k: DP.KINDS[k])
+    val = o3.number_input({"pct": "Percent change", "add": "Units to add per week (each SKU-location)",
+                           "set": "Units per week (each SKU-location)"}[kind],
+                          value=20.0 if kind == "pct" else 1.0, step=5.0 if kind == "pct" else 1.0)
+    r1, r2 = st.columns([1, 2])
+    reason = r1.selectbox("Reason", DP.REASONS)
+    note = r2.text_input("Note (who asked, which customer, source)", "")
+    draft = {"uids": uids, "start": start, "end": end, "kind": kind, "value": val}
+    prev = DP.apply(s, F, FDATES, OVS + [draft])
+    rows = np.where(s["uid"].isin(uids).to_numpy())[0]
+    before, after = FINAL[rows].sum(0), prev[rows].sum(0)
+    pf = go.Figure()
+    pf.add_trace(go.Scatter(x=FDATES, y=F[rows].sum(0), name="Statistical", line=dict(color=INK, dash="dash")))
+    pf.add_trace(go.Scatter(x=FDATES, y=before, name="Plan now", line=dict(color=GREY, width=2)))
+    pf.add_trace(go.Scatter(x=FDATES, y=after, name="Plan with this override", line=dict(color=ACCENT, width=3)))
+    pf.update_layout(title=f"Preview, units per week: {scope_label[:80]}", height=300,
+                     margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.25))
+    st.plotly_chart(pf, width="stretch")
+    st.caption(f"26-week total: {before.sum():,.0f} → {after.sum():,.0f} units "
+               f"({(after.sum() - before.sum()) * 1:+,.0f}). Cost value change: "
+               f"{money(((prev[rows] - FINAL[rows]).sum(1) * s['unit_cost'].to_numpy()[rows]).sum())}.")
+    if st.button("Save override", type="primary", disabled=not len(uids)):
+        DP.add_override(v, uids, scope_label, start, end, kind, val, reason, note)
+        st.success("Override saved. Stock levels and suggested orders now use the new plan.")
+        st.rerun()
+
+    if OVS:
+        log = pd.DataFrame([{"Delete": False, "id": o["id"], "Scope": o["scope"], "SKU-locations": len(o["uids"]),
+                             "Weeks": f"{o['start']} to {o['end']}", "Change": f"{DP.KINDS[o['kind']]}: {o['value']:g}",
+                             "Reason": o["reason"], "Note": o["note"], "Saved": o["created"]} for o in OVS])
+        ed = st.data_editor(log, hide_index=True, width="stretch", disabled=[c_ for c_ in log.columns if c_ != "Delete"],
+                            column_config={"id": None}, key=f"ovlog_{v}")
+        if st.button("Delete selected overrides"):
+            DP.delete_overrides(v, set(ed.loc[ed["Delete"], "id"]))
+            st.rerun()
+        ch = (np.abs(f["rop"] - run_findings(v, targets, float(cycle), special)["rop"]) > 0).sum()
+        st.caption(f"Overrides change the recommended reorder point on {int(ch):,} SKU-locations.")
+    else:
+        st.caption("No overrides yet: the final plan equals the statistical forecast.")
+
+    st.subheader("3 · Publish and compare")
+    p1, p2 = st.columns([3, 1])
+    label = p1.text_input("Plan name", f"Plan for week of {FDATES[0]:%b %d, %Y}")
+    if p2.button("Publish plan", type="primary"):
+        DP.publish(v, s, FINAL, FDATES, label, len(OVS))
+        st.success("Published. It's now the version to compare next month's plan against.")
+        st.rerun()
+    vers = DP.versions(v)
+    if not vers:
+        st.info("No published plans yet. Publish this one to start a version history.")
+    else:
+        names = {x["file"]: f"{x['label']} · published {x['published']} · {x['overrides']} overrides" for x in vers}
+        pick = st.selectbox("Compare today's plan with", list(names), format_func=lambda k: names[k])
+        old = DP.load_version(v, pick, s, FDATES)[m]
+        w = {"Units": np.ones(len(sub)), "Sales value ($)": price, "Cost value ($)": sub["unit_cost"].to_numpy()}[measure]
+        cmp_ = pd.DataFrame({"grp": "Total" if by is None else sub[by].astype(str).to_numpy(),
+                             "Published": np.nansum(old, 1) * w, "Today": Xm.sum(1) * w})
+        g = cmp_.groupby("grp")[["Published", "Today"]].sum().rename_axis(by_label)
+        g["Change"] = (g["Today"] - g["Published"]).round(0)
+        g["Change %"] = g["Change"] / g["Published"].replace(0, np.nan)
+        f_ = "{:,.0f}" if measure == "Units" else "${:,.0f}"
+        st.dataframe(g.sort_values("Change", key=np.abs, ascending=False).style.format(
+            {"Published": f_, "Today": f_, "Change": f_, "Change %": "{:+.1%}"}, na_rep="–"), width="stretch")
+        d_ = pd.DataFrame({"Part": sub["item_id"].to_numpy(), "Loc": sub["location_id"].to_numpy(),
+                           "Description": sub["description"].to_numpy(), "Published": np.nansum(old, 1),
+                           "Today": Xm.sum(1)})
+        d_["Change (units)"] = (d_["Today"] - d_["Published"]).round(1)
+        d_ = d_[d_["Change (units)"].abs() >= 0.5]
+        if d_.empty:
+            st.caption("No part-level changes since that version.")
+        else:
+            st.caption(f"{len(d_):,} parts changed since that version; biggest changes first (26-week units)")
+            st.dataframe(d_.reindex(d_["Change (units)"].abs().sort_values(ascending=False).index).head(15).style.format(
+                {"Published": "{:,.1f}", "Today": "{:,.1f}", "Change (units)": "{:+,.1f}"}), hide_index=True, width="stretch")
+
+    st.subheader("4 · Export")
+    e1, e2, e3 = st.columns(3)
+    e1.download_button("Final plan by week (CSV)", DP.export_wide(sub, Fm, Xm, FDATES), f"{v}_demand_plan.csv", "text/csv")
+    e2.download_button("Override log (CSV)", pd.DataFrame(OVS).drop(columns=["uids"], errors="ignore").to_csv(index=False),
+                       f"{v}_overrides.csv", "text/csv", disabled=not OVS)
+    e3.download_button("Review flags (CSV)", fl.drop(columns=["uid"]).to_csv(index=False), f"{v}_review_flags.csv", "text/csv")
+
+
+{"Summary": page_summary, "Demand plan": page_demand_plan, "Planning assistant": page_assistant, "Value impact": page_value, "Scenario planning": page_scenarios,
  "Financial P&L": page_pnl, "KPI scorecard": page_scorecard,
  "Forecast accuracy": page_accuracy, "Inventory": page_inventory, "Part detail": page_part,
  "Approvals": page_approvals, "Mock ERP": page_erp, "Upload data": page_upload,
