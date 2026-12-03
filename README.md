@@ -41,6 +41,11 @@ What it does:
     calculations (KPIs, part search, scenarios, P&L, suggested orders) and shows its work. It can draft POs and
     min/max changes; nothing is written to the ERP until you click Confirm. Needs `ANTHROPIC_API_KEY` in
     `.streamlit/secrets.toml` or the Streamlit Cloud app's Secrets (see `.streamlit/secrets.toml.example`).
+13. **Runs the demand plan** (Demand plan page): the forward 26-week forecast rolled up by category, location,
+    supplier, ABC class or demand pattern, weekly or monthly, in units or dollars; a review list of parts to check
+    (big changes, high forecast error, stock-out risk, new parts, season peaks); planner overrides by part or for a
+    whole filtered group, with a reason and preview; publish a plan version and compare against the last one; CSV
+    export. Overrides flow through to recommended stock levels, Inventory, Approvals and Part detail.
 
 > **Security rule.** This repo holds mock data only and may be public. Never put an
 > employer's or partner's data in it. Real partner data goes in `data/partner/`, which
@@ -117,10 +122,11 @@ python -m src.pipeline                     # optional: re-run forecasts
 ## Project layout
 
 ```
-app.py                     Streamlit dashboard (13 pages)
+app.py                     Streamlit dashboard (14 pages)
 src/upload.py              CSV upload checks for the Upload data page
 src/scenarios.py           Scenario planning: futures, strategy replay, ranking, contingency plan
 src/assistant.py           Planning assistant: Claude tool definitions and the agent loop
+src/demand_plan.py         Demand plan: overrides, review flags, roll-ups, published versions
 src/pnl.py                 Customer P&L model: monthly impact, annual statement, actuals tracker
 src/config.py              Settings and the four mock companies
 src/synthetic.py           Mock ERP data generator
@@ -135,6 +141,7 @@ data/mock_erp/             SQLite mock ERP, rebuilt on first run (not in git)
 data/uploads/              Files from the Upload data page (not in git)
 data/scenarios/            Saved futures and contingency plans (not in git)
 data/pl_actuals/           Saved P&L actuals (not in git)
+data/plans/                Demand-plan overrides and published versions (not in git)
 ```
 
 ## What the mock-data results say (and don't)
