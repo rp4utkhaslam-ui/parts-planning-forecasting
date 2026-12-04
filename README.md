@@ -46,6 +46,10 @@ What it does:
     (big changes, high forecast error, stock-out risk, new parts, season peaks); planner overrides by part or for a
     whole filtered group, with a reason and preview; publish a plan version and compare against the last one; CSV
     export. Overrides flow through to recommended stock levels, Inventory, Approvals and Part detail.
+14. **Runs a mock parts marketplace** (Exchange page, "Annona Exchange"): sell excess and dead stock to other dealers
+    and buy parts you are short on from their excess. Simulated peer members, listings and purchase requests (seeded
+    per company); buys write to the mock ERP as purchase orders, accepted sales reduce on-hand stock, and an activity
+    ledger tracks cash freed and the 3% seller fee. Saved to `data/exchange/` (not committed); reset from the page.
 
 > **Security rule.** This repo holds mock data only and may be public. Never put an
 > employer's or partner's data in it. Real partner data goes in `data/partner/`, which
@@ -122,11 +126,12 @@ python -m src.pipeline                     # optional: re-run forecasts
 ## Project layout
 
 ```
-app.py                     Streamlit dashboard (14 pages)
+app.py                     Streamlit dashboard (15 pages)
 src/upload.py              CSV upload checks for the Upload data page
 src/scenarios.py           Scenario planning: futures, strategy replay, ranking, contingency plan
 src/assistant.py           Planning assistant: Claude tool definitions and the agent loop
 src/demand_plan.py         Demand plan: overrides, review flags, roll-ups, published versions
+src/exchange.py            Mock marketplace: simulated peers, listings, matches, trade ledger
 src/pnl.py                 Customer P&L model: monthly impact, annual statement, actuals tracker
 src/config.py              Settings and the four mock companies
 src/synthetic.py           Mock ERP data generator

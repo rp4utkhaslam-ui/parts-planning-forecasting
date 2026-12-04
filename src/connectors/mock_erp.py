@@ -107,6 +107,18 @@ class MockERPConnector(ERPConnector):
                           f"{r.item_id} {r.from_location}->{r.to_location} x {r.qty:g}")
         return len(lines)
 
+    def record_exchange_sale(self, lines: pd.DataFrame) -> int:
+        """lines: item_id, location_id, qty, ref. Stock sold to another dealer leaves on hand."""
+        with sqlite3.connect(self.db_path) as con:
+            for r in lines.itertuples(index=False):
+                old = con.execute("SELECT on_hand FROM inventory WHERE item_id=? AND location_id=?",
+                                  (r.item_id, r.location_id)).fetchone()
+                con.execute("UPDATE inventory SET on_hand = MAX(on_hand - ?, 0) WHERE item_id=? AND location_id=?",
+                            (float(r.qty), r.item_id, r.location_id))
+                self._log(con, "exchange_sale", r.ref, "on_hand", None if old is None else f"{old[0]:g}",
+                          f"{r.item_id}@{r.location_id} -{r.qty:g}")
+        return len(lines)
+
     def update_min_max(self, changes: pd.DataFrame) -> int:
         """changes: item_id, location_id, new_min, new_max."""
         with sqlite3.connect(self.db_path) as con:

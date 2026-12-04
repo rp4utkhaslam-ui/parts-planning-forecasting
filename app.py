@@ -1,6 +1,6 @@
 """Interactive proof-of-concept dashboard (setup guide Step 9).
 
-Run locally or in GitHub Codespaces (14 pages):   streamlit run app.py
+Run locally or in GitHub Codespaces (15 pages):   streamlit run app.py
 Deploy: Streamlit Community Cloud, main file app.py (see README).
 """
 from __future__ import annotations
@@ -21,6 +21,7 @@ from src import pnl as PNL
 from src import scenarios as SCN
 from src import assistant as ASST
 from src import demand_plan as DP
+from src import exchange as EX
 
 st.set_page_config(page_title="Parts demand planning: proof of concept", layout="wide")
 
@@ -117,7 +118,7 @@ def erp_conn(v: str) -> MockERPConnector:
 
 
 PAGES = ["Summary", "Demand plan", "Planning assistant", "Value impact", "Scenario planning", "Financial P&L", "KPI scorecard", "Forecast accuracy", "Inventory", "Part detail",
-         "Approvals", "Mock ERP", "Upload data", "Settings and data"]
+         "Approvals", "Exchange", "Mock ERP", "Upload data", "Settings and data"]
 
 # ---------------------------------------------------------------- sidebar
 st.sidebar.title("Parts planning POC")
@@ -1807,8 +1808,174 @@ def page_demand_plan():
     e3.download_button("Review flags (CSV)", fl.drop(columns=["uid"]).to_csv(index=False), f"{v}_review_flags.csv", "text/csv")
 
 
+
+def page_exchange():
+    st.title("Annona Exchange: trade parts with other dealers")
+    st.markdown("A **mock** B2B marketplace. Sell your excess and dead stock to other dealers in the network, and buy parts "
+                "you are short on from their excess, usually faster and cheaper than a new supplier order. "
+                "Peer members, their listings and their requests are simulated; your trades write to the mock ERP.")
+    st.caption(f"Members are anonymous until a trade is accepted. Seller fee: {EX.FEE:.0%} of each completed sale.")
+    if "flash" in st.session_state:
+        st.success(st.session_state.pop("flash"))
+    conn = erp_conn(v)
+    inv = live_inventory()
+    ST = EX.load_state(v)
+    pos = EX.position(s, s["uid"].map(inv["on_hand"]).fillna(0).to_numpy(), s["uid"].map(inv["on_order"]).fillna(0).to_numpy(),
+                      f["rop"], f["out"])
+    mem = EX.members(v)
+    net = EX.network_listings(v, s, set(pos.loc[pos["short"] > 0, "item_id"]))
+    for lid, q in ST["bought"].items():                      # stock you already bought is gone from the listing
+        net.loc[net["listing_id"] == lid, "qty"] -= q
+    net = net[net["qty"] > 0]
+    matches = EX.buy_matches(pos, net)
+    listed = {x["uid"] for x in ST["my_listings"] if x["qty"] > 0}
+    ex_val = float((pos["excess"] * pos["unit_cost"]).sum())
+    led = pd.DataFrame(ST["ledger"])
+
+    m = st.columns(5)
+    m[0].metric("Your listable excess", money(ex_val), help="Stock above the order-up-to level plus dead stock, at cost.")
+    m[1].metric("Network members", f"{len(mem)}")
+    m[2].metric("Matches for your shortages", f"{len(matches):,}")
+    m[3].metric("Savings vs. new orders", money(matches["savings"].clip(lower=0).sum()) if len(matches) else "$0")
+    m[4].metric("Cash freed so far", money(led.loc[led["side"] == "Sold", "net"].sum()) if len(led) else "$0")
+
+    tabs = st.tabs(["Buy: fill shortages", "Sell: list excess", "Requests for your parts", "Network", "Activity"])
+
+    with tabs[0]:
+        st.markdown("Parts below their reorder point, matched to the best peer offer for the same part number. "
+                    "**Days saved** compares the member's ship time to your supplier's lead time.")
+        if matches.empty:
+            st.info("No shortages have a peer listing right now.")
+        else:
+            b = matches[["listing_id", "item_id", "location_id", "location_name", "abc", "short", "member", "city", "rating",
+                         "buy_qty", "unit_cost", "ask", "cost", "savings", "ship_days", "days_saved", "member_id"]].head(200).copy()
+            b.insert(0, "Buy", False)
+            ed = st.data_editor(b, hide_index=True, width="stretch", key=f"ex_buy_{v}", height=380,
+                                disabled=[c for c in b.columns if c not in ("Buy", "buy_qty")],
+                                column_config={"item_id": "Part", "location_id": None, "location_name": "Branch", "abc": "ABC",
+                                               "member": "Seller", "city": "Ships from", "rating": "Rating",
+                                               "ship_days": "Ship days", "days_saved": "Days saved",
+                                               "short": "You need", "buy_qty": "Buy qty", "unit_cost": st.column_config.NumberColumn("Your cost", format="$%.2f"),
+                                               "ask": st.column_config.NumberColumn("Their price", format="$%.2f"),
+                                               "cost": st.column_config.NumberColumn("Total", format="$%.0f"),
+                                               "savings": st.column_config.NumberColumn("Savings", format="$%.0f"),
+                                               "member_id": None, "listing_id": None})
+            if st.button("Request to buy selected", type="primary"):
+                sel = ed[ed["Buy"] & (ed["buy_qty"] > 0)].copy()
+                if sel.empty:
+                    st.warning("Tick at least one row first.")
+                else:
+                    avail = net.set_index("listing_id")["qty"]
+                    taken = sel.groupby("listing_id")["buy_qty"].cumsum() - sel["buy_qty"]
+                    sel["qty"] = np.minimum(sel["buy_qty"], (sel["listing_id"].map(avail) - taken).clip(lower=0)).astype(float)
+                    sel = sel[sel["qty"] > 0]
+                    sel["supplier_id"] = "EXCH-" + sel["member_id"]
+                    sel["expected_date"] = sel["ship_days"].map(EX.expected_date)
+                    conn.create_po(sel[["item_id", "location_id", "supplier_id", "qty", "expected_date"]])
+                    for x in sel.itertuples(index=False):
+                        ST["bought"][x.listing_id] = ST["bought"].get(x.listing_id, 0) + int(x.qty)
+                        EX.record(ST, "Bought", x.member, x.item_id, x.location_id, float(x.qty), float(x.ask))
+                    EX.save_state(v, ST)
+                    st.session_state["flash"] = (f"{len(sel)} Exchange purchases accepted by the sellers and written to the mock ERP as "
+                                                 f"purchase orders ({money((sel['qty'] * sel['ask']).sum())}); they now show as on order.")
+                    st.rerun()
+
+    with tabs[1]:
+        st.markdown("Suggested listings: stock above what you need to hold, and parts with no sales in a year. "
+                    "Pick a discount to cost; listing does not change your ERP until a buyer's request is accepted.")
+        disc = st.slider("Discount to your cost", 0.0, 0.6, 0.25, 0.05, format="%.2f")
+        sg = EX.sell_suggestions(pos, disc, listed)
+        if sg.empty:
+            st.info("Nothing left to list.")
+        else:
+            st.caption(f"{len(sg):,} parts, {money(sg['book_value'].sum())} at cost; recovering about "
+                       f"{money(sg['net_recovery'].sum())} after the fee if all of it sells.")
+            sv = sg[["uid", "item_id", "location_id", "location_name", "description", "reason", "on_hand", "out",
+                     "qty", "unit_cost", "ask", "book_value", "net_recovery"]].head(200).copy()
+            sv.insert(0, "List", False)
+            ed = st.data_editor(sv, hide_index=True, width="stretch", key=f"ex_sell_{v}", height=380,
+                                disabled=[c for c in sv.columns if c not in ("List", "qty", "ask")],
+                                column_config={"uid": None, "item_id": "Part", "location_id": None, "location_name": "Branch",
+                                               "description": "Description", "reason": "Why", "on_hand": "On hand",
+                                               "out": "Order-up-to", "qty": "List qty",
+                                               "unit_cost": st.column_config.NumberColumn("Your cost", format="$%.2f"),
+                                               "ask": st.column_config.NumberColumn("Asking price", format="$%.2f"),
+                                               "book_value": st.column_config.NumberColumn("At cost", format="$%.0f"),
+                                               "net_recovery": st.column_config.NumberColumn("Net after fee", format="$%.0f")})
+            if st.button("Publish selected listings", type="primary"):
+                sel = ed[ed["List"] & (ed["qty"] > 0)]
+                if sel.empty:
+                    st.warning("Tick at least one row first.")
+                else:
+                    n = EX.publish_listings(v, ST, sel)
+                    EX.save_state(v, ST)
+                    st.session_state["flash"] = f"{n} listings published to the network. Check **Requests for your parts** for buyers."
+                    st.rerun()
+        if ST["my_listings"]:
+            st.markdown("**Your live listings**")
+            st.dataframe(pd.DataFrame(ST["my_listings"]).drop(columns=["uid"]), hide_index=True, width="stretch")
+
+    with tabs[2]:
+        rq = pd.DataFrame(ST["requests"])
+        if rq.empty:
+            st.info("No requests yet. Publish listings on the Sell tab; simulated members respond straight away.")
+        else:
+            rq["value"] = rq["qty"] * rq["offer"]
+            st.caption("Accepting reduces your on-hand stock in the mock ERP and records the sale, net of the fee.")
+            rq.insert(0, "Accept", False)
+            ed = st.data_editor(rq, hide_index=True, width="stretch", key=f"ex_req_{v}",
+                                disabled=[c for c in rq.columns if c != "Accept"],
+                                column_config={"offer": st.column_config.NumberColumn("Offer / unit", format="$%.2f"),
+                                               "value": st.column_config.NumberColumn("Value", format="$%.0f")})
+            c1, c2 = st.columns(2)
+            if c1.button("Accept selected", type="primary"):
+                sel = ed[ed["Accept"]]
+                if len(sel):
+                    sel = sel.assign(ref=sel["request_id"])
+                    conn.record_exchange_sale(sel[["item_id", "location_id", "qty", "ref"]])
+                    done = set(sel["request_id"])
+                    for x in sel.itertuples(index=False):
+                        EX.record(ST, "Sold", x.member, x.item_id, x.location_id, float(x.qty), float(x.offer))
+                        for L in ST["my_listings"]:
+                            if L["listing_id"] == x.listing_id:
+                                L["qty"] = max(0, L["qty"] - int(x.qty))
+                    ST["requests"] = [r for r in ST["requests"] if r["request_id"] not in done]
+                    EX.save_state(v, ST)
+                    st.session_state["flash"] = f"{len(sel)} sales completed and written to the mock ERP."
+                    st.rerun()
+            if c2.button("Decline selected"):
+                done = set(ed.loc[ed["Accept"], "request_id"])
+                ST["requests"] = [r for r in ST["requests"] if r["request_id"] not in done]
+                EX.save_state(v, ST)
+                st.rerun()
+
+    with tabs[3]:
+        st.markdown("Dealers in the network (simulated). Names stay hidden until a trade is agreed.")
+        st.dataframe(mem.drop(columns=["member_id"]).rename(columns={"miles": "Miles away", "ship_days": "Ship days",
+                     "rating": "Rating", "trades": "Trades"}), hide_index=True, width="stretch")
+        by = net.groupby("member", as_index=False).agg(listings=("listing_id", "count"),
+                                                       value=("ask", lambda x: float((x * net.loc[x.index, "qty"]).sum())))
+        st.caption(f"{len(net):,} peer listings worth {money(by['value'].sum())} at asking price.")
+        st.dataframe(by.style.format({"value": "${:,.0f}"}), hide_index=True, width="stretch")
+
+    with tabs[4]:
+        if led.empty:
+            st.info("No trades yet.")
+        else:
+            a1, a2, a3 = st.columns(3)
+            sold, bought = led[led["side"] == "Sold"], led[led["side"] == "Bought"]
+            a1.metric("Sold (net of fees)", money(sold["net"].sum()))
+            a2.metric("Fees paid", money(sold["fee"].sum()))
+            a3.metric("Bought", money(bought["gross"].sum()))
+            st.dataframe(led.iloc[::-1], hide_index=True, width="stretch")
+        if st.button("Reset the Exchange demo for this company",
+                     help="Clears listings, requests and the ledger. Mock ERP changes stay; use Reset on the Mock ERP page to undo those."):
+            EX.reset(v)
+            st.rerun()
+
+
 {"Summary": page_summary, "Demand plan": page_demand_plan, "Planning assistant": page_assistant, "Value impact": page_value, "Scenario planning": page_scenarios,
  "Financial P&L": page_pnl, "KPI scorecard": page_scorecard,
  "Forecast accuracy": page_accuracy, "Inventory": page_inventory, "Part detail": page_part,
- "Approvals": page_approvals, "Mock ERP": page_erp, "Upload data": page_upload,
+ "Approvals": page_approvals, "Exchange": page_exchange, "Mock ERP": page_erp, "Upload data": page_upload,
  "Settings and data": page_settings}[page]()
